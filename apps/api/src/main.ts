@@ -21,7 +21,7 @@ async function bootstrap(): Promise<void> {
     forbidNonWhitelisted: true,
   }));
  const port = Number(
-  process.env.PORT || process.env.API_PORT || 3001
+  process.env.PORT || 3001
 );
 
 await app.listen(port, '0.0.0.0');
