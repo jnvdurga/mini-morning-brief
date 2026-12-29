@@ -119,6 +119,8 @@ Bad-row policy:
 - Repeated imports do not create duplicate instruments or market records.
 - The script reports CSV totals, accepted keys, invalid rows, duplicate handling, newly inserted instruments and market records, and existing market records skipped. It exits non-zero if the import fails.
 
+The importer reads `apps/api/.env` as a local fallback; a `DATABASE_URL` already set in the process environment takes precedence. Prisma-only URL options such as `schema`, `connection_limit`, and `pool_timeout` are removed for psycopg. TLS options psycopg cannot honor are rejected rather than silently ignored. The importer never prints the connection URL or credentials.
+
 ## API
 
 ### `GET /health`
@@ -244,13 +246,18 @@ The Compose stack provides PostgreSQL, API, frontend, health checks, dependencie
 3. Deploy.
 4. Add the resulting Vercel domain to Render `CORS_ORIGINS`.
 
+In this deployment layout, Vercel hosts the frontend and the NestJS API runs separately. Configure `DATABASE_URL` on the API host, not just in the Vercel frontend project. To seed that API's database, run the importer with the exact same database URL supplied to the API.
+
 The import script can run against the Neon/production database:
 
 ```powershell
 $env:DATABASE_URL="<production URL>"
 $env:CSV_FILE_PATH="data/market-data.csv"
+npm run prisma:deploy -w apps/api
 python scripts/import_market_data.py
 ```
+
+Apply the migrations before importing. The importer inserts missing instrument and market-data keys and skips existing `(symbol)` and `(instrumentId, date)` keys without overwriting them. It does not prove that its target is the database used by a deployed API; compare the configured URLs through your hosting providers' secret-safe settings and verify records there.
 
 ## Design decisions
 

@@ -2,6 +2,7 @@ import csv
 import logging
 import os
 import sys
+
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -14,6 +15,14 @@ from dotenv import load_dotenv
 
 
 REQUIRED_COLUMNS = ["date", "symbol", "name", "sector", "open", "high", "low", "close", "volume"]
+PRISMA_ONLY_QUERY_PARAMETERS = {
+    "connection_limit",
+    "pgbouncer",
+    "pool_timeout",
+    "schema",
+    "socket_timeout",
+}
+UNSUPPORTED_PRISMA_TLS_PARAMETERS = {"sslaccept", "sslidentity", "sslpassword"}
 logger = logging.getLogger("market-data-import")
 
 
@@ -42,12 +51,36 @@ class ImportStats:
 
 
 def get_psycopg_database_url(database_url: str) -> str:
-    parts = urlsplit(database_url)
+    try:
+        parts = urlsplit(database_url.strip())
+        hostname = parts.hostname
+        parts.port
+    except ValueError as exc:
+        raise ValueError("DATABASE_URL is malformed") from exc
+
+    if parts.scheme not in {"postgres", "postgresql"}:
+        raise ValueError("DATABASE_URL must use the postgres or postgresql scheme")
+    if not hostname or parts.path in {"", "/"}:
+        raise ValueError("DATABASE_URL must include a database host and name")
+    if parts.fragment:
+        raise ValueError("DATABASE_URL must not contain a fragment")
+
+    query_parameters = parse_qsl(parts.query, keep_blank_values=True)
+    unsupported_tls_parameters = {
+        key.lower()
+        for key, _ in query_parameters
+        if key.lower() in UNSUPPORTED_PRISMA_TLS_PARAMETERS
+    }
+    if unsupported_tls_parameters:
+        raise ValueError(
+            "DATABASE_URL uses Prisma TLS parameters psycopg cannot honor; "
+            "configure libpq options such as sslmode, sslcert, sslkey, or sslrootcert"
+        )
 
     query_params = [
         (key, value)
-        for key, value in parse_qsl(parts.query)
-        if key != "schema"
+        for key, value in query_parameters
+        if key.lower() not in PRISMA_ONLY_QUERY_PARAMETERS
     ]
 
     return urlunsplit((
@@ -254,7 +287,15 @@ def import_records(
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-load_dotenv(PROJECT_ROOT / "apps" / "api" / ".env")
+def load_database_url() -> str:
+    load_dotenv(PROJECT_ROOT / "apps" / "api" / ".env", override=False)
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise ValueError(
+            "DATABASE_URL is required; set it in the environment or apps/api/.env"
+        )
+    get_psycopg_database_url(database_url)
+    return database_url
 
 
 def resolve_csv_path(csv_file_path: str) -> Path:
@@ -266,11 +307,13 @@ def resolve_csv_path(csv_file_path: str) -> Path:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    csv_path = resolve_csv_path(os.getenv("CSV_FILE_PATH", "data/market-data.csv"))
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        logger.error("DATABASE_URL is required")
+    try:
+        database_url = load_database_url()
+    except ValueError as exc:
+        logger.error("Database configuration error: %s", exc)
         return 2
+
+    csv_path = resolve_csv_path(os.getenv("CSV_FILE_PATH", "data/market-data.csv"))
     if not csv_path.is_file():
         logger.error("CSV file not found: %s", csv_path)
         return 2
@@ -283,10 +326,17 @@ def main() -> int:
             stats.existing_market_records_skipped,
         ) = import_records(database_url, records)
     except psycopg.Error as exc:
-        logger.error("Database import failed: %s", exc)
+        logger.error(
+            "Database import failed (%s); check DATABASE_URL, database access, "
+            "and whether the Prisma migrations have been applied",
+            type(exc).__name__,
+        )
+        return 1
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.error("Import failed: %s", exc)
         return 1
     except Exception as exc:
-        logger.exception("Import failed: %s", exc)
+        logger.error("Import failed (%s)", type(exc).__name__)
         return 1
 
     logger.info(
